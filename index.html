@@ -114,6 +114,7 @@
 
   .ticks { display: flex; gap: 10px; flex-wrap: wrap; }
   .tick {
+    position: relative;
     width: 40px; height: 40px;
     border-radius: 50%;
     border: 1.5px solid var(--paper-dim);
@@ -139,6 +140,16 @@
     40% { transform: scale(1.18); }
     100% { transform: scale(1); }
   }
+  .tick.pressing { transform: scale(0.92); border-color: var(--gold); }
+  .note-dot {
+    position: absolute;
+    top: -3px; right: -3px;
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    background: var(--gold);
+    border: 1.5px solid var(--ink);
+  }
+  .tick.done .note-dot { border-color: var(--gold); background: var(--ink); }
 
   .legend {
     font-family: var(--font-mono);
@@ -170,7 +181,7 @@
       <div class="bar-track"><div class="bar-fill" id="barFill"></div></div>
     </header>
 
-    <div class="legend">Tap a mark as each lecture is finished — every one is worth 100/590%.</div>
+    <div class="legend">Tap a mark as each lecture is finished · every one is worth 100/590% · hold a mark for 1.5s to add a note.</div>
 
     <div class="days" id="days"><!-- populated by JS --></div>
 
@@ -183,13 +194,15 @@
 (function () {
   const TOTAL = 590;
   const TOTAL_DAYS = 130;
-  const STORAGE_KEY = 'syllabus-ledger-590-130';
+  const STATE_KEY = 'syllabus-ledger-590-130';
+  const NOTES_KEY = 'syllabus-ledger-590-130-notes';
+  const LONG_PRESS_MS = 1500;
 
-  // Day 1 anchor date — change this if your start date differs
   const START_DATE = new Date(2026, 7, 18); // Aug 18, 2026
   const WEEKDAY = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
   const MONTH = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  function dateForDay(dayNumber) { // 1-based
+  
+  function dateForDay(dayNumber) {
     const d = new Date(START_DATE);
     d.setDate(START_DATE.getDate() + (dayNumber - 1));
     return d;
@@ -203,16 +216,13 @@
   const TODAY = new Date();
   TODAY.setHours(0,0,0,0);
 
-  // Even distribution of the 70 "5-lecture" days among 130 days
-  // (70 days of 5, 60 days of 4 => 70*5 + 60*4 = 350+240 = 590)
-  const EXTRA_DAYS = TOTAL - TOTAL_DAYS * 4; // 70
-  function lecturesForDay(dIndex) { // 0-based
+  const EXTRA_DAYS = TOTAL - TOTAL_DAYS * 4;
+  function lecturesForDay(dIndex) {
     const a = Math.floor((dIndex) * EXTRA_DAYS / TOTAL_DAYS);
     const b = Math.floor((dIndex + 1) * EXTRA_DAYS / TOTAL_DAYS);
     return 4 + (b - a);
   }
 
-  // Build day -> lecture index ranges
   const dayRanges = [];
   let cursor = 0;
   for (let d = 0; d < TOTAL_DAYS; d++) {
@@ -222,6 +232,7 @@
   }
 
   let state = new Array(TOTAL).fill(false);
+  let notes = {};
 
   const daysEl = document.getElementById('days');
   const pctEl = document.getElementById('pctDisplay');
@@ -263,7 +274,12 @@
         t.className = 'tick' + (state[i] ? ' done' : '');
         t.textContent = (i - r.start) + 1;
         t.dataset.idx = i;
-        t.addEventListener('click', onTick);
+        if (notes[i]) {
+          const dot = document.createElement('span');
+          dot.className = 'note-dot';
+          t.appendChild(dot);
+        }
+        attachPressHandlers(t, i);
         ticksEl.appendChild(t);
       }
       dayEl.appendChild(ticksEl);
@@ -280,47 +296,114 @@
     barEl.style.width = pct + '%';
   }
 
-  function onTick(e) {
-    const idx = parseInt(e.currentTarget.dataset.idx, 10);
+  function toggleTick(el, idx) {
     state[idx] = !state[idx];
-    e.currentTarget.classList.add('pulse');
-    setTimeout(() => e.currentTarget.classList.remove('pulse'), 320);
-    save();
+    el.classList.add('pulse');
+    setTimeout(() => el.classList.remove('pulse'), 320);
+    saveState();
     render();
   }
 
-  async function save() {
+  function promptForNote(idx) {
+    const existing = notes[idx] || '';
+    const input = window.prompt(existing ? 'Edit note for this lecture:' : 'Add a note for this lecture:', existing);
+    if (input === null) return;
+    const trimmed = input.trim();
+    if (trimmed) {
+      notes[idx] = trimmed;
+    } else {
+      delete notes[idx];
+    }
+    saveNotes();
+    render();
+  }
+
+  function attachPressHandlers(el, idx) {
+    let timer = null;
+    let longPressed = false;
+
+    function start(e) {
+      longPressed = false;
+      el.classList.add('pressing');
+      timer = setTimeout(() => {
+        longPressed = true;
+        el.classList.remove('pressing');
+        promptForNote(idx);
+      }, LONG_PRESS_MS);
+    }
+    function cancel() {
+      clearTimeout(timer);
+      el.classList.remove('pressing');
+    }
+    function end(e) {
+      clearTimeout(timer);
+      el.classList.remove('pressing');
+      if (!longPressed) {
+        toggleTick(el, idx);
+      }
+    }
+
+    el.addEventListener('pointerdown', start);
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointerleave', cancel);
+    el.addEventListener('pointercancel', cancel);
+    el.addEventListener('click', (e) => e.preventDefault());
+  }
+
+  function saveState() {
     try {
-      await window.storage.set(STORAGE_KEY, JSON.stringify(state), false);
+      localStorage.setItem(STATE_KEY, JSON.stringify(state));
     } catch (err) {
-      console.error('save failed', err);
+      console.error('save state failed', err);
     }
   }
 
-  async function load() {
+  function saveNotes() {
     try {
-      const result = await window.storage.get(STORAGE_KEY, false);
-      if (result && result.value) {
-        const parsed = JSON.parse(result.value);
+      localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
+    } catch (err) {
+      console.error('save notes failed', err);
+    }
+  }
+
+  function load() {
+    try {
+      const savedState = localStorage.getItem(STATE_KEY);
+      if (savedState) {
+        const parsed = JSON.parse(savedState);
         if (Array.isArray(parsed) && parsed.length === TOTAL) {
           state = parsed;
         }
       }
     } catch (err) {
-      // no saved data yet — that's fine
+      console.error('load state failed', err);
+    }
+    try {
+      const savedNotes = localStorage.getItem(NOTES_KEY);
+      if (savedNotes) {
+        const parsed = JSON.parse(savedNotes);
+        if (parsed && typeof parsed === 'object') {
+          notes = parsed;
+        }
+      }
+    } catch (err) {
+      console.error('load notes failed', err);
     }
     render();
   }
 
-  document.getElementById('resetBtn').addEventListener('click', async () => {
-    state = new Array(TOTAL).fill(false);
-    await save();
-    render();
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    if (confirm("Are you sure you want to clear all progress and notes?")) {
+      state = new Array(TOTAL).fill(false);
+      notes = {};
+      saveState();
+      saveNotes();
+      render();
+    }
   });
 
   load();
 })();
 </script>
 </body>
-  </html>
-  
+</html>
