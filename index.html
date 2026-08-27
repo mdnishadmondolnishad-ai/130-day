@@ -4,6 +4,13 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>Syllabus Ledger — 590/130</title>
+
+<!-- Web App Standalone / Fullscreen Meta Tags -->
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#12182b">
+
 <style>
   :root{
     --ink: #12182b;
@@ -111,6 +118,7 @@
   .day.complete .day-title { color: var(--gold-dim); }
   .day.complete .day-date { color: var(--gold-dim); }
   .day.today .day-date { color: var(--gold); }
+  .day.overflow .day-title .n { color: #e57373; }
 
   .ticks { display: flex; gap: 10px; flex-wrap: wrap; }
   .tick {
@@ -181,7 +189,7 @@
       <div class="bar-track"><div class="bar-fill" id="barFill"></div></div>
     </header>
 
-    <div class="legend">Tap a mark as each lecture is finished · every one is worth 100/590% · hold a mark for 1.5s to add a note.</div>
+    <div class="legend">Tap a mark as each lecture is finished · missed lessons create extended days · hold 1.5s for note.</div>
 
     <div class="days" id="days"><!-- populated by JS --></div>
 
@@ -193,7 +201,7 @@
 <script>
 (function () {
   const TOTAL = 590;
-  const TOTAL_DAYS = 130;
+  const BASE_DAYS = 130;
   const STATE_KEY = 'syllabus-ledger-590-130';
   const NOTES_KEY = 'syllabus-ledger-590-130-notes';
   const LONG_PRESS_MS = 1500;
@@ -202,9 +210,9 @@
   const WEEKDAY = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
   const MONTH = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
   
-  function dateForDay(dayNumber) {
+  function dateForDayIndex(dayNum) {
     const d = new Date(START_DATE);
-    d.setDate(START_DATE.getDate() + (dayNumber - 1));
+    d.setDate(START_DATE.getDate() + (dayNum - 1));
     return d;
   }
   function formatDate(d) {
@@ -213,21 +221,29 @@
   function isSameDay(a, b) {
     return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
   }
-  const TODAY = new Date();
-  TODAY.setHours(0,0,0,0);
 
-  const EXTRA_DAYS = TOTAL - TOTAL_DAYS * 4;
-  function lecturesForDay(dIndex) {
-    const a = Math.floor((dIndex) * EXTRA_DAYS / TOTAL_DAYS);
-    const b = Math.floor((dIndex + 1) * EXTRA_DAYS / TOTAL_DAYS);
+  const EXTRA_DAYS = TOTAL - BASE_DAYS * 4;
+  function baseLecturesForDay(dIndex) {
+    const a = Math.floor(dIndex * EXTRA_DAYS / BASE_DAYS);
+    const b = Math.floor((dIndex + 1) * EXTRA_DAYS / BASE_DAYS);
     return 4 + (b - a);
   }
 
-  const dayRanges = [];
+  // Pre-calculate baseline day target allocations
+  const baseDayAssignments = [];
   let cursor = 0;
-  for (let d = 0; d < TOTAL_DAYS; d++) {
-    const count = lecturesForDay(d);
-    dayRanges.push({ day: d + 1, start: cursor, count, date: dateForDay(d + 1) });
+  for (let d = 0; d < BASE_DAYS; d++) {
+    const count = baseLecturesForDay(d);
+    const indices = [];
+    for (let i = 0; i < count; i++) {
+      indices.push(cursor + i);
+    }
+    baseDayAssignments.push({
+      dayNumber: d + 1,
+      date: dateForDayIndex(d + 1),
+      indices: indices,
+      plannedCount: count
+    });
     cursor += count;
   }
 
@@ -239,60 +255,149 @@
   const countEl = document.getElementById('countDisplay');
   const barEl = document.getElementById('barFill');
 
-  function currentDayNumber() {
-    for (const r of dayRanges) {
-      for (let i = r.start; i < r.start + r.count; i++) {
-        if (!state[i]) return r.day;
+  function getDisplayDays() {
+    const TODAY = new Date();
+    TODAY.setHours(0,0,0,0);
+
+    const displayDays = [];
+    const overflowGroups = [];
+
+    baseDayAssignments.forEach(bDay => {
+      const dDate = new Date(bDay.date);
+      dDate.setHours(0,0,0,0);
+
+      const isPast = dDate < TODAY;
+      const isToday = isSameDay(dDate, TODAY);
+
+      if (isPast) {
+        const completedIndices = bDay.indices.filter(idx => state[idx]);
+        const missedIndices = bDay.indices.filter(idx => !state[idx]);
+
+        displayDays.push({
+          dayNumber: bDay.dayNumber,
+          date: bDay.date,
+          indices: completedIndices,
+          plannedCount: bDay.plannedCount,
+          isPast: true,
+          isToday: false,
+          missedCount: missedIndices.length
+        });
+
+        if (missedIndices.length > 0) {
+          overflowGroups.push({
+            fromDay: bDay.dayNumber,
+            indices: missedIndices
+          });
+        }
+      } else {
+        displayDays.push({
+          dayNumber: bDay.dayNumber,
+          date: bDay.date,
+          indices: bDay.indices,
+          plannedCount: bDay.plannedCount,
+          isPast: false,
+          isToday: isToday,
+          missedCount: 0
+        });
       }
+    });
+
+    let nextDayNum = BASE_DAYS + 1;
+    overflowGroups.forEach(group => {
+      displayDays.push({
+        dayNumber: nextDayNum,
+        date: dateForDayIndex(nextDayNum),
+        indices: group.indices,
+        plannedCount: group.indices.length,
+        isPast: false,
+        isToday: false,
+        isOverflow: true,
+        rolledFrom: group.fromDay
+      });
+      nextDayNum++;
+    });
+
+    return displayDays;
+  }
+
+  function currentDayNumber(displayDays) {
+    const TODAY = new Date();
+    TODAY.setHours(0,0,0,0);
+
+    for (const d of displayDays) {
+      const dDate = new Date(d.date);
+      dDate.setHours(0,0,0,0);
+      if (isSameDay(dDate, TODAY)) return d.dayNumber;
     }
-    return TOTAL_DAYS;
+    for (const d of displayDays) {
+      if (d.indices.some(idx => !state[idx])) return d.dayNumber;
+    }
+    return displayDays.length;
   }
 
   function render() {
     daysEl.innerHTML = '';
-    dayRanges.forEach(r => {
-      const doneCount = state.slice(r.start, r.start + r.count).filter(Boolean).length;
-      const dayComplete = doneCount === r.count;
-      const today = isSameDay(r.date, TODAY);
+    const displayDays = getDisplayDays();
+
+    displayDays.forEach(r => {
+      const doneCount = r.indices.filter(idx => state[idx]).length;
+      const dayComplete = r.indices.length > 0 && doneCount === r.indices.length;
 
       const dayEl = document.createElement('div');
-      dayEl.className = 'day' + (dayComplete ? ' complete' : '') + (today ? ' today' : '');
+      dayEl.className = 'day' 
+        + (dayComplete ? ' complete' : '') 
+        + (r.isToday ? ' today' : '')
+        + (r.isOverflow ? ' overflow' : '');
+
+      let statusText = `${doneCount}/${r.plannedCount}`;
+      if (r.isPast && r.missedCount > 0) {
+        statusText += ` · ${r.missedCount} rolled over`;
+      } else if (r.isOverflow) {
+        statusText = `${doneCount}/${r.indices.length} (from Day ${r.rolledFrom})`;
+      } else if (dayComplete) {
+        statusText += ' ✓';
+      }
 
       const head = document.createElement('div');
       head.className = 'day-head';
       head.innerHTML = `<span class="day-title-group">
-          <span class="day-title">Day <span class="n">${r.day}</span></span>
-          <span class="day-date">${formatDate(r.date)}${today ? ' · today' : ''}</span>
+          <span class="day-title">Day <span class="n">${r.dayNumber}</span></span>
+          <span class="day-date">${formatDate(r.date)}${r.isToday ? ' · today' : ''}</span>
         </span>
-        <span class="day-status">${doneCount}/${r.count}${dayComplete ? ' ✓' : ''}</span>`;
+        <span class="day-status">${statusText}</span>`;
       dayEl.appendChild(head);
 
       const ticksEl = document.createElement('div');
       ticksEl.className = 'ticks';
-      for (let i = r.start; i < r.start + r.count; i++) {
+      r.indices.forEach((globalIdx, localIdx) => {
         const t = document.createElement('div');
-        t.className = 'tick' + (state[i] ? ' done' : '');
-        t.textContent = (i - r.start) + 1;
-        t.dataset.idx = i;
-        if (notes[i]) {
+        t.className = 'tick' + (state[globalIdx] ? ' done' : '');
+        t.textContent = localIdx + 1;
+        t.dataset.idx = globalIdx;
+        if (notes[globalIdx]) {
           const dot = document.createElement('span');
           dot.className = 'note-dot';
           t.appendChild(dot);
         }
-        attachPressHandlers(t, i);
+        attachPressHandlers(t, globalIdx);
         ticksEl.appendChild(t);
-      }
+      });
+
       dayEl.appendChild(ticksEl);
       daysEl.appendChild(dayEl);
     });
-    updateTally();
+
+    updateTally(displayDays);
   }
 
-  function updateTally() {
+  function updateTally(displayDays) {
     const done = state.filter(Boolean).length;
     const pct = (done * 100 / TOTAL);
+    const activeDay = currentDayNumber(displayDays);
+    const totalDaysCount = displayDays.length;
+
     pctEl.innerHTML = pct.toFixed(2) + '<span class="pct-unit">%</span>';
-    countEl.innerHTML = `${done} / ${TOTAL}<br>day ${currentDayNumber()} of ${TOTAL_DAYS}`;
+    countEl.innerHTML = `${done} / ${TOTAL}<br>day ${activeDay} of ${totalDaysCount}`;
     barEl.style.width = pct + '%';
   }
 
